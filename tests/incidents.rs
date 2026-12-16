@@ -166,3 +166,43 @@ fn inc4_every_permit_gives_back_exactly_one_slot() {
     assert!(query.join().is_err());
     assert_eq!(pool.running("g", "a"), Some(0), "panic while holding a permit");
 }
+
+/// INC-6: `reload` rebuilt every cluster from zero, so queries still running were
+/// forgotten and the cluster was filled a second time on top of them.
+#[test]
+fn inc6_reload_keeps_the_running_count_and_the_cap() {
+    let pool = pool(&[("a", 2)]);
+    let config = |max| PoolConfig::default().group("g", vec![ClusterConfig::new("a", max)]);
+    let first = pool.try_acquire("g").unwrap();
+    let second = pool.try_acquire("g").unwrap();
+
+    pool.reload(config(3));
+    assert_eq!(pool.running("g", "a"), Some(2));
+    let third = pool.try_acquire("g").expect("the new cap is 3");
+    assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
+
+    [first, second, third].into_iter().for_each(Permit::release);
+    assert_eq!(pool.running("g", "a"), Some(0));
+    assert_eq!(pool.admissions("g", "a"), 3);
+}
+
+/// INC-6: the same must hold for a cluster that leaves the config and comes back while
+/// its old queries are still running. Its admissions metric must not go backwards.
+#[test]
+fn inc6_removed_cluster_is_remembered() {
+    let pool = pool(&[("a", 1)]);
+    let old_query = pool.try_acquire("g").unwrap();
+
+    pool.reload(PoolConfig::default().group("g", vec![ClusterConfig::new("b", 0)]));
+    assert_eq!(pool.running("g", "a"), None);
+    assert_eq!(pool.admissions("g", "a"), 1);
+    assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
+
+    pool.reload(PoolConfig::default().group("g", vec![ClusterConfig::new("a", 1)]));
+    assert_eq!(pool.running("g", "a"), Some(1));
+    assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
+
+    old_query.release();
+    assert!(pool.try_acquire("g").is_ok());
+    assert_eq!(pool.admissions("g", "a"), 2);
+}

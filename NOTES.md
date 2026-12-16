@@ -42,7 +42,16 @@ target.
 
 Changes, and why each one helps (or didn't):
 
--
+| Step | 1 thread | 4 threads | 16 threads |
+|------|----------|-----------|------------|
+| After Part 1 | 6.86 Melem/s | 2.30 Melem/s | 1.22 Melem/s |
+| 1. `admissions` as an atomic | 18.40 Melem/s | 4.67 Melem/s | 3.20 Melem/s |
+
+1. **`admissions` moved from a `Mutex<HashMap>` to an `AtomicU64` in `ClusterState`.**
+   Every admission in every group took the same lock, built a `"group/cluster"` string and
+   hashed it, all to add 1. Now it is one `fetch_add` on a cluster we already hold. With
+   one thread the gain is the string, the hash lookup and the lock itself; with 16 it is
+   also no longer queueing on one lock.
 
 Selection policy, and why:
 
@@ -51,6 +60,23 @@ Selection policy, and why:
 ## Part 4: Global admission across 6 pods
 
 ## Bonus: INC-5 and INC-6
+
+**INC-6.** `reload` built every `ClusterState` from zero. Running queries were forgotten,
+so dashboards showed 0 and the cluster was filled again on top of them, above its cap.
+
+Fix: `known` keeps the state of every cluster seen since startup, keyed by (group, name),
+and `reload` reuses it and only updates the cap. This also covers a cluster that is
+removed and added back while its old queries still run. `try_acquire` never touches
+`known`. Tests: `inc6_reload_keeps_the_running_count_and_the_cap`,
+`inc6_removed_cluster_is_remembered`.
+
+Guarantees: `running` and `admissions` are never reset by a reload, and old and new
+queries count against the same cap. If the new cap is below `running`, the cluster takes
+nothing until it drains (as in INC-2). Not guaranteed: a `try_acquire` that read the old
+config just before the swap can still admit one query to a cluster being removed.
+
+Cost: removed clusters stay in `known` until restart, one small entry per distinct name.
+That would only matter if cluster names were generated without bound.
 
 ## Before shipping, I would still want
 

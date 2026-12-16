@@ -56,6 +56,8 @@ struct ClusterState {
     name: String,
     max_running: AtomicU64,
     running: AtomicU64,
+    /// Total queries ever admitted; only goes up.
+    admissions: AtomicU64,
 }
 
 impl ClusterState {
@@ -64,6 +66,7 @@ impl ClusterState {
             name: config.name.clone(),
             max_running: AtomicU64::new(config.max_running),
             running: AtomicU64::new(0),
+            admissions: AtomicU64::new(0),
         }
     }
 
@@ -99,16 +102,24 @@ impl ClusterState {
     }
 }
 
+type Groups = HashMap<String, Vec<Arc<ClusterState>>>;
+/// Keyed by (group, cluster name).
+type KnownClusters = HashMap<(String, String), Arc<ClusterState>>;
+
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
-    admissions: Mutex<HashMap<String, u64>>,
+    /// Clusters in the current config: the ones that take queries.
+    groups: RwLock<Groups>,
+    /// Every cluster seen since startup, including removed ones, so that its counters
+    /// survive a reload. Never touched by `try_acquire`. Lock it before `groups`.
+    known: Mutex<KnownClusters>,
 }
 
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
+        let mut known = KnownClusters::new();
         Arc::new(Self {
-            groups: RwLock::new(build_groups(&config)),
-            admissions: Mutex::new(HashMap::new()),
+            groups: RwLock::new(build_groups(&config, &mut known)),
+            known: Mutex::new(known),
         })
     }
 
@@ -142,12 +153,7 @@ impl ClusterPool {
             }
         };
 
-        *self
-            .admissions
-            .lock()
-            .unwrap()
-            .entry(format!("{group}/{}", state.name))
-            .or_insert(0) += 1;
+        state.admissions.fetch_add(1, Ordering::Relaxed);
 
         Ok(Permit {
             cluster: Arc::clone(state),
@@ -177,12 +183,11 @@ impl ClusterPool {
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
-        self.admissions
+        self.known
             .lock()
             .unwrap()
-            .get(&format!("{group}/{cluster}"))
-            .copied()
-            .unwrap_or(0)
+            .get(&(group.to_string(), cluster.to_string()))
+            .map_or(0, |c| c.admissions.load(Ordering::Relaxed))
     }
 
     /// Admin API: change a cluster's capacity at runtime.
@@ -197,7 +202,10 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
-        *self.groups.write().unwrap() = build_groups(&config);
+        // Holding `known` until the swap is done keeps concurrent reloads in order.
+        let mut known = self.known.lock().unwrap();
+        let groups = build_groups(&config, &mut known);
+        *self.groups.write().unwrap() = groups;
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -214,15 +222,24 @@ impl ClusterPool {
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
-    config
-        .groups
-        .iter()
-        .map(|(group, clusters)| {
-            let states = clusters.iter().map(|c| Arc::new(ClusterState::new(c))).collect();
-            (group.clone(), states)
-        })
-        .collect()
+/// Build the groups of `config`, reusing the state of every cluster already in `known`
+/// so that its counters carry over. Only the cap comes from the new config.
+fn build_groups(config: &PoolConfig, known: &mut KnownClusters) -> Groups {
+    let mut groups = Groups::new();
+    for (group, clusters) in &config.groups {
+        let states = clusters
+            .iter()
+            .map(|c| {
+                let state = known
+                    .entry((group.clone(), c.name.clone()))
+                    .or_insert_with(|| Arc::new(ClusterState::new(c)));
+                state.max_running.store(c.max_running, Ordering::Relaxed);
+                Arc::clone(state)
+            })
+            .collect();
+        groups.insert(group.clone(), states);
+    }
+    groups
 }
 
 /// Proof of admission. The holder may run one query on `cluster()`.
