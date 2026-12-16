@@ -8,8 +8,11 @@
 //!
 //! See README.md for the tasks.
 
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -102,6 +105,60 @@ impl ClusterState {
     }
 }
 
+/// Take a slot on the freer of two random clusters. `None` means that this pair did not
+/// work out, not that the group is full.
+///
+/// If every caller went for the least-loaded cluster, all threads would fight over one
+/// `running` counter. Random pairs spread them out and still avoid loaded clusters.
+fn take_from_random_pair(clusters: &[Arc<ClusterState>]) -> Option<&Arc<ClusterState>> {
+    if clusters.len() < 2 {
+        return None;
+    }
+    let (a, b) = random_pair(clusters.len());
+    let (a, b) = (&clusters[a], &clusters[b]);
+    let freer = if a.available() >= b.available() { a } else { b };
+    freer.try_increment().then_some(freer)
+}
+
+/// Take a slot on the cluster with the most free slots. Losing the race for it says
+/// nothing about the others, so look again; `None` means a scan found no free slot.
+fn take_least_loaded(clusters: &[Arc<ClusterState>]) -> Option<&Arc<ClusterState>> {
+    loop {
+        let (state, free) = clusters
+            .iter()
+            .map(|c| (c, c.available()))
+            .max_by_key(|&(_, free)| free)?;
+        if free == 0 {
+            return None;
+        }
+        if state.try_increment() {
+            return Some(state);
+        }
+    }
+}
+
+/// Two different random indexes below `len`, which must be at least 2.
+fn random_pair(len: usize) -> (usize, usize) {
+    thread_local! {
+        // xorshift64 state: never zero, and seeded differently in every thread.
+        static RNG: Cell<u64> = Cell::new(RandomState::new().build_hasher().finish() | 1);
+    }
+    let random = RNG.with(|rng| {
+        let mut x = rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rng.set(x);
+        x
+    });
+    // Scale each 32-bit half to its range; this avoids a division.
+    let scale = |half: u64, range: usize| ((half * range as u64) >> 32) as usize;
+    let a = scale(random & 0xffff_ffff, len);
+    let b = scale(random >> 32, len - 1);
+    // Skip over `a` so that the two always differ.
+    (a, if b >= a { b + 1 } else { b })
+}
+
 type Groups = HashMap<String, Vec<Arc<ClusterState>>>;
 /// Keyed by (group, cluster name).
 type KnownClusters = HashMap<(String, String), Arc<ClusterState>>;
@@ -128,29 +185,16 @@ impl ClusterPool {
         groups.get(group)?.iter().find(|c| c.name == cluster).cloned()
     }
 
-    /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
+    /// Admit one query to a lightly loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         // Choose under the shared lock instead of copying the list: a copy bumps the
         // reference count of every cluster, and all threads share those counts.
         let groups = self.groups.read().unwrap();
         let clusters = groups.get(group).ok_or(AcquireError::UnknownGroup)?;
 
-        // Least-loaded: take the cluster with the most free slots. Losing the race for it
-        // says nothing about the others, so look again; only a full group is `Busy`.
-        let state = loop {
-            let (state, free) = clusters
-                .iter()
-                .map(|c| (c, c.available()))
-                .max_by_key(|&(_, free)| free)
-                .ok_or(AcquireError::Busy)?;
-            if free == 0 {
-                return Err(AcquireError::Busy);
-            }
-            if state.try_increment() {
-                break state;
-            }
-        };
-
+        let state = take_from_random_pair(clusters)
+            .or_else(|| take_least_loaded(clusters))
+            .ok_or(AcquireError::Busy)?;
         state.admissions.fetch_add(1, Ordering::Relaxed);
 
         Ok(Permit {
