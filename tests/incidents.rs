@@ -92,3 +92,30 @@ fn inc2_lowering_the_cap_of_a_busy_cluster_keeps_the_group_available() {
     running.pop().unwrap().release();
     assert_eq!(pool.try_acquire("g").unwrap().cluster(), "cut");
 }
+
+/// INC-3: racing callers pick the same least-loaded cluster. The ones that lose its last
+/// slot got `Busy` without looking at the rest of the group. There is exactly one slot
+/// per caller and nothing is released, so every caller must get one.
+#[test]
+fn inc3_losing_a_race_for_one_cluster_is_not_busy() {
+    for round in 0..1_000 {
+        let pool = pool(&[("a", 2), ("b", 2), ("c", 2), ("d", 2)]);
+        let barrier = Barrier::new(THREADS);
+
+        let results: Vec<_> = thread::scope(|s| {
+            let callers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        pool.try_acquire("g")
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+
+        let refused = results.iter().filter(|r| r.is_err()).count();
+        assert_eq!(refused, 0, "round {round}: callers refused with free slots left");
+        assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
+    }
+}
