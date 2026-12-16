@@ -75,8 +75,10 @@ impl ClusterState {
         self.max_running.load(Ordering::Relaxed)
     }
 
+    /// Free slots. Zero when `running` is above the cap, which is a normal state after
+    /// `set_max_running` lowers the cap of a busy cluster.
     fn available(&self) -> u64 {
-        self.max_running() - self.running()
+        self.max_running().saturating_sub(self.running())
     }
 
     /// Take one slot, or return `false` if the cluster is full.

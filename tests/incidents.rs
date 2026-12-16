@@ -4,7 +4,7 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use admission::{ClusterConfig, ClusterPool, Permit, PoolConfig};
+use admission::{AcquireError, ClusterConfig, ClusterPool, Permit, PoolConfig};
 
 const THREADS: usize = 8;
 
@@ -67,4 +67,28 @@ fn inc1_cluster_is_usable_after_a_spike() {
 
     assert_eq!(pool.running("g", "trino-3"), Some(0), "idle cluster must count zero");
     assert!(pool.try_acquire("g").is_ok(), "idle cluster must admit queries");
+}
+
+/// INC-2: lowering the cap below `running` is legal, but `max_running - running` then
+/// underflows. Debug builds panic; release builds see the overloaded cluster as the
+/// least loaded, pick it every time, and report `Busy` while another cluster is idle.
+#[test]
+fn inc2_lowering_the_cap_of_a_busy_cluster_keeps_the_group_available() {
+    // "idle" starts with no capacity so that all 40 queries land on "cut".
+    let pool = pool(&[("cut", 40), ("idle", 0)]);
+    let mut running: Vec<_> = (0..40).map(|_| pool.try_acquire("g").unwrap()).collect();
+
+    pool.set_max_running("g", "cut", 10);
+    pool.set_max_running("g", "idle", 1);
+
+    let on_idle = pool.try_acquire("g").expect("the idle cluster has a free slot");
+    assert_eq!(on_idle.cluster(), "idle");
+
+    // The cut cluster takes no new queries until it has drained below its new cap.
+    running.drain(..30).for_each(Permit::release);
+    assert_eq!(pool.running("g", "cut"), Some(10));
+    assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
+
+    running.pop().unwrap().release();
+    assert_eq!(pool.try_acquire("g").unwrap().cluster(), "cut");
 }
