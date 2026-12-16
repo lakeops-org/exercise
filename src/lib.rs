@@ -123,19 +123,17 @@ impl ClusterPool {
         })
     }
 
-    fn clusters(&self, group: &str) -> Option<Vec<Arc<ClusterState>>> {
-        self.groups.read().unwrap().get(&group.to_string()).cloned()
-    }
-
     fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
-        self.clusters(group)?
-            .into_iter()
-            .find(|c| c.name == cluster)
+        let groups = self.groups.read().unwrap();
+        groups.get(group)?.iter().find(|c| c.name == cluster).cloned()
     }
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
+        // Choose under the shared lock instead of copying the list: a copy bumps the
+        // reference count of every cluster, and all threads share those counts.
+        let groups = self.groups.read().unwrap();
+        let clusters = groups.get(group).ok_or(AcquireError::UnknownGroup)?;
 
         // Least-loaded: take the cluster with the most free slots. Losing the race for it
         // says nothing about the others, so look again; only a full group is `Busy`.

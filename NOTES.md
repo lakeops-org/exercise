@@ -46,12 +46,21 @@ Changes, and why each one helps (or didn't):
 |------|----------|-----------|------------|
 | After Part 1 | 6.86 Melem/s | 2.30 Melem/s | 1.22 Melem/s |
 | 1. `admissions` as an atomic | 18.40 Melem/s | 4.67 Melem/s | 3.20 Melem/s |
+| 2. Choose under the read lock | 52.74 Melem/s | 4.50 Melem/s | 2.52 Melem/s |
 
 1. **`admissions` moved from a `Mutex<HashMap>` to an `AtomicU64` in `ClusterState`.**
    Every admission in every group took the same lock, built a `"group/cluster"` string and
    hashed it, all to add 1. Now it is one `fetch_add` on a cluster we already hold. With
    one thread the gain is the string, the hash lookup and the lock itself; with 16 it is
    also no longer queueing on one lock.
+2. **Choose under the read lock instead of cloning the cluster list.** Each call copied
+   the `Vec` and bumped the reference count of all 8 clusters, then undid it. Now only the
+   chosen cluster's `Arc` is cloned, for the permit. One thread got 2.9x faster. **It did
+   not help under contention: 16 threads got about 21% slower than step 1.** The shared
+   writes that limit it are still there: the `RwLock` reader count, and `running` of the
+   one least-loaded cluster that every thread picks. My guess, not measured, is that the
+   copying spaced those writes out. Kept because the code is simpler, the uncontended
+   cost is much lower, and it closes a gap in INC-6.
 
 Selection policy, and why:
 
@@ -68,12 +77,13 @@ Fix: `known` keeps the state of every cluster seen since startup, keyed by (grou
 and `reload` reuses it and only updates the cap. This also covers a cluster that is
 removed and added back while its old queries still run. `try_acquire` never touches
 `known`. Tests: `inc6_reload_keeps_the_running_count_and_the_cap`,
-`inc6_removed_cluster_is_remembered`.
+`inc6_removed_cluster_is_remembered`, `inc6_reload_under_load_never_exceeds_the_cap` (8
+threads against a constant reload; if `reload` drops the state it fails every time).
 
 Guarantees: `running` and `admissions` are never reset by a reload, and old and new
 queries count against the same cap. If the new cap is below `running`, the cluster takes
-nothing until it drains (as in INC-2). Not guaranteed: a `try_acquire` that read the old
-config just before the swap can still admit one query to a cluster being removed.
+nothing until it drains (as in INC-2). `try_acquire` chooses while holding the shared
+lock, so once `reload` returns no query is admitted to a removed cluster.
 
 Cost: removed clusters stay in `known` until restart, one small entry per distinct name.
 That would only matter if cluster names were generated without bound.

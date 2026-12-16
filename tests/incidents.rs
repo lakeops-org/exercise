@@ -1,6 +1,7 @@
 //! Reproductions of the production incidents in README.md. Each test fails on the
 //! original code.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -205,4 +206,59 @@ fn inc6_removed_cluster_is_remembered() {
     old_query.release();
     assert!(pool.try_acquire("g").is_ok());
     assert_eq!(pool.admissions("g", "a"), 2);
+}
+
+/// INC-6 under load: queries come and go while `reload` keeps removing cluster "b" and
+/// adding it back. The test keeps its own count of live queries per cluster, which must
+/// never pass the cap, and nothing may be lost once the traffic stops.
+#[test]
+fn inc6_reload_under_load_never_exceeds_the_cap() {
+    const CAP: u64 = 2;
+    const CALLS: usize = 20_000;
+    let both = || vec![ClusterConfig::new("a", CAP), ClusterConfig::new("b", CAP)];
+    let only_a = || vec![ClusterConfig::new("a", CAP)];
+    let pool = ClusterPool::new(PoolConfig::default().group("g", both()));
+
+    let live = [AtomicU64::new(0), AtomicU64::new(0)];
+    let peak = AtomicU64::new(0);
+    let admitted = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+
+    thread::scope(|s| {
+        let reloader = s.spawn(|| {
+            while !done.load(SeqCst) {
+                pool.reload(PoolConfig::default().group("g", only_a()));
+                pool.reload(PoolConfig::default().group("g", both()));
+            }
+        });
+        let callers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                s.spawn(|| {
+                    for _ in 0..CALLS {
+                        let Ok(permit) = pool.try_acquire("g") else {
+                            continue;
+                        };
+                        // Counted only while the permit is held, so `live` never
+                        // overstates the number of running queries.
+                        let live = &live[usize::from(permit.cluster() == "b")];
+                        peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
+                        admitted.fetch_add(1, SeqCst);
+                        thread::yield_now();
+                        live.fetch_sub(1, SeqCst);
+                        permit.release();
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = callers.into_iter().map(|c| c.join()).collect();
+        done.store(true, SeqCst);
+        reloader.join().unwrap();
+        assert!(results.iter().all(|r| r.is_ok()), "a caller panicked");
+    });
+
+    assert!(peak.load(SeqCst) <= CAP, "{} live queries, cap {CAP}", peak.load(SeqCst));
+    assert_eq!(pool.running("g", "a"), Some(0));
+    assert_eq!(pool.running("g", "b"), Some(0));
+    let counted = pool.admissions("g", "a") + pool.admissions("g", "b");
+    assert_eq!(counted, admitted.load(SeqCst), "admissions metric");
 }
