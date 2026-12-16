@@ -79,13 +79,17 @@ impl ClusterState {
         self.max_running() - self.running()
     }
 
+    /// Take one slot, or return `false` if the cluster is full.
+    ///
+    /// The check and the increment must be one atomic step: with a separate load and
+    /// store, two threads can both take the last slot and only one gets counted.
+    /// `Relaxed` is enough because `running` guards no other memory.
     fn try_increment(&self) -> bool {
-        let current = self.running.load(Ordering::Relaxed);
-        if current >= self.max_running() {
-            return false;
-        }
-        self.running.store(current + 1, Ordering::Relaxed);
-        true
+        self.running
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < self.max_running()).then_some(current + 1)
+            })
+            .is_ok()
     }
 
     fn decrement(&self) {

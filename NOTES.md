@@ -4,7 +4,7 @@
 
 | Incident | Root cause | Reproducing test | Fix |
 |----------|------------|------------------|-----|
-| INC-1 | | | |
+| INC-1 | `try_increment` did a separate `load` and `store`. Two threads could read the same `running` and both store `running + 1`, so two queries were admitted but one was counted, and the cap was exceeded. Each uncounted query still decremented on release, so `running` wrapped below zero to about `u64::MAX` and the cluster looked full until a restart. In release builds `max_running - running` then wrapped to more than `max_running`, so the broken cluster looked the least loaded, was picked every time, and made the whole group `Busy`. | `inc1_concurrent_acquires_never_exceed_the_cap`, `inc1_cluster_is_usable_after_a_spike` | Check and increment in one atomic step with `fetch_update` (a CAS loop). A stronger ordering would not help: `SeqCst` orders the load and the store but does not stop another thread running between them. |
 | INC-2 | | | |
 | INC-3 | | | |
 | INC-4 | | | |
