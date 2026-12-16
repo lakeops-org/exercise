@@ -13,11 +13,32 @@
 
 Machine (CPU and core count): Apple M3 Pro, 11 cores (5 performance + 6 efficiency)
 
-| Bench | Before | After |
-|-------|--------|-------|
-| acquire_release/1  | 491.37 ns, 2.04 Melem/s | |
-| acquire_release/4  | 938.78 ns, 4.26 Melem/s | |
-| acquire_release/16 | 5.58 µs, 2.87 Melem/s | |
+| Bench | Before (starter) | After Part 1 (corrected baseline) | After |
+|-------|------------------|-----------------------------------|-------|
+| acquire_release/1  | 491.37 ns, 2.04 Melem/s | 145.71 ns, 6.86 Melem/s | |
+| acquire_release/4  | 938.78 ns, 4.26 Melem/s (invalid, see below) | 1.74 µs, 2.30 Melem/s | |
+| acquire_release/16 | 5.58 µs, 2.87 Melem/s (invalid, see below) | 13.08 µs, 1.22 Melem/s | |
+
+**The starter's 4 and 16 thread numbers do not measure admission.** The bench ignores
+errors (`if let Ok(permit) = ...`), and with more than one thread the INC-1 race soon
+wraps `running` below zero. From then on nearly every call returns `Busy`, which is
+cheap: no `admissions` mutex, no permit, no release. I counted the successful calls in
+the same workload (4M calls, 3 runs each):
+
+| Threads | Starter: calls admitted | After Part 1: calls admitted |
+|---------|-------------------------|------------------------------|
+| 1  | 100% | 100% |
+| 4  | 0.01% or less | 100% |
+| 16 | 0.01% or less | 100% |
+
+So the drop at 4 and 16 threads after Part 1 is not a regression: the code now does the
+work that the starter was refusing. Only the 1 thread row compares like with like. It
+got about 3.4x faster because the INC-3 and INC-4 fixes removed string allocations and
+the lookup by name on release.
+
+I use "After Part 1" to judge each change below, and still aim for 3x the starter's
+published number on `acquire_release/16` (at least 8.6 Melem/s), which is the stricter
+target.
 
 Changes, and why each one helps (or didn't):
 
