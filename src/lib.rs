@@ -150,9 +150,7 @@ impl ClusterPool {
             .or_insert(0) += 1;
 
         Ok(Permit {
-            pool: Arc::clone(self),
-            group: group.to_string(),
-            cluster: state.name.clone(),
+            cluster: Arc::clone(state),
         })
     }
 
@@ -164,12 +162,6 @@ impl ClusterPool {
     ) -> Result<Permit, AcquireError> {
         let _ = (group, wait);
         todo!("Part 3")
-    }
-
-    fn release(&self, group: &str, cluster: &str) {
-        if let Some(state) = self.find(group, cluster) {
-            state.decrement();
-        }
     }
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
@@ -234,19 +226,27 @@ fn build_groups(config: &PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> 
 }
 
 /// Proof of admission. The holder may run one query on `cluster()`.
+///
+/// Dropping the permit gives the slot back, so a cancelled or panicking query cannot
+/// leak it. It holds the cluster it was counted on, not its name, so the decrement
+/// always hits the counter that was incremented.
 pub struct Permit {
-    pool: Arc<ClusterPool>,
-    group: String,
-    cluster: String,
+    cluster: Arc<ClusterState>,
 }
 
 impl Permit {
     pub fn cluster(&self) -> &str {
-        &self.cluster
+        &self.cluster.name
     }
 
     /// Give the slot back once the query has finished.
     pub fn release(self) {
-        self.pool.release(&self.group, &self.cluster);
+        // `self` is dropped here, and `Drop` does the work.
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.cluster.decrement();
     }
 }

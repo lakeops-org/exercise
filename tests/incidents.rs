@@ -119,3 +119,50 @@ fn inc3_losing_a_race_for_one_cluster_is_not_busy() {
         assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
     }
 }
+
+/// INC-4: a client disconnect drops the request future while it waits for the engine, so
+/// the line that calls `release` never runs. The slot must come back anyway.
+#[tokio::test]
+async fn inc4_cancelled_query_gives_its_slot_back() {
+    let pool = pool(&[("a", 1)]);
+    let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+
+    let query = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        async move {
+            let permit = pool.try_acquire("g").unwrap();
+            admitted_tx.send(()).unwrap();
+            std::future::pending::<()>().await; // the engine never answers
+            permit.release();
+        }
+    });
+    admitted_rx.await.unwrap();
+    assert_eq!(pool.running("g", "a"), Some(1));
+
+    query.abort();
+    assert!(query.await.unwrap_err().is_cancelled());
+
+    assert_eq!(pool.running("g", "a"), Some(0));
+    assert!(pool.try_acquire("g").is_ok());
+}
+
+/// INC-4: however a permit ends, it gives back exactly one slot. In particular `release`
+/// followed by the implicit drop must not count twice.
+#[test]
+fn inc4_every_permit_gives_back_exactly_one_slot() {
+    let pool = pool(&[("a", 3)]);
+    let [released, dropped, panicked] = [(); 3].map(|_| pool.try_acquire("g").unwrap());
+
+    released.release();
+    assert_eq!(pool.running("g", "a"), Some(2), "explicit release");
+
+    drop(dropped);
+    assert_eq!(pool.running("g", "a"), Some(1), "drop without release");
+
+    let query = thread::spawn(move || {
+        let _permit = panicked;
+        panic!("query panicked (expected by this test)");
+    });
+    assert!(query.join().is_err());
+    assert_eq!(pool.running("g", "a"), Some(0), "panic while holding a permit");
+}
